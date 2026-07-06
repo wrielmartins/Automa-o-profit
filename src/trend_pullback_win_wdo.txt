@@ -1,0 +1,442 @@
+// =====================================================================
+//  TREND PULLBACK MULTI-FILTRO  —  WINFUT / WDOFUT  (Daytrade)
+//  Linguagem: NTSL (Profit / Nelogica)
+// ---------------------------------------------------------------------
+//  Estrategia seguidora de tendencia com entrada em pullback e
+//  confluencia de filtros:
+//    - Tendencia:     EMA curta x EMA longa + SMA de fundo (200)
+//    - Forca:         ADX acima de limiar (evita mercado lateral)
+//    - Volatilidade:  ATR (Wilder, calculado manualmente) dentro de faixa
+//    - Fluxo do dia:  VWAP intradiaria (calculada manualmente)
+//    - Momentum:      histograma MACD (EMAs recursivas manuais) virando
+//    - Estrutura:     pullback recente na EMA longa + candle de retomada
+//    - Barreiras:     nao opera colado na maxima/minima do dia anterior
+//
+//  Stops:  tecnico (fundo/topo dos ultimos N candles), com teto maximo
+//          por ativo. Breakeven apos 1R e trailing por ATR apos 1,5R.
+//  Alvos:  dinamicos (fator x ATR), limitados a faixa:
+//          WIN: 100 a 500 pontos   |   WDO: 5 a 10 pontos
+//
+//  O ativo (WIN ou WDO) e detectado automaticamente pelo nivel de preco.
+//
+//  Gestao diaria: limite de perda, meta opcional de ganho, maximo de
+//  trades e de perdas seguidas; zeragem compulsoria por horario.
+//
+//  RECOMENDADO: grafico de 5 minutos; execucao "a cada alteracao de
+//  preco" para os stops funcionarem intra-candle. Faca backtest e
+//  simulacao antes de usar em conta real. Veja o README do repositorio.
+// =====================================================================
+
+input
+  // ----- Janela de operacao (formato HHMM) -----
+  HoraInicio(930);         // primeiro horario permitido para entradas
+  HoraFimEntradas(1600);   // ultimo horario permitido para entradas
+  HoraZeragem(1645);       // zeragem compulsoria da posicao
+
+  // ----- Medias e filtros de tendencia -----
+  PeriodoEmaCurta(9);
+  PeriodoEmaLonga(21);
+  PeriodoTendencia(200);   // SMA de fundo (intraday)
+  SuavizacaoADX(9);
+  PeriodoADX(14);
+  AdxMinimo(22);           // abaixo disso o mercado e considerado lateral
+
+  // ----- MACD (calculado manualmente) -----
+  MacdCurta(12);
+  MacdLonga(26);
+  MacdSinal(9);
+
+  // ----- Volatilidade / alvos / trailing -----
+  PeriodoATR(14);
+  FatorAlvoATR(2.0);       // alvo = fator x ATR (limitado a faixa do ativo)
+  FatorTrailingATR(2.5);   // distancia do trailing stop, em ATRs
+  GatilhoTrailing(1.5);    // liga o trailing apos andar 1,5R a favor
+  GatilhoBreakeven(1.0);   // move o stop para o preco de entrada apos 1R
+  RRMinimo(1.5);           // relacao alvo/risco minima para aceitar o trade
+
+  // ----- Estrutura do pullback e stop tecnico -----
+  BarrasPullback(5);       // toque na EMA longa nas ultimas N barras
+  BarrasSwing(8);          // fundo/topo tecnico usado como stop
+  EsperaAposSaida(2);      // barras de espera apos encerrar um trade
+
+  // ----- Perfil WIN (valores em pontos do indice) -----
+  AlvoMinWin(100);
+  AlvoMaxWin(500);
+  StopMaxWin(150);
+  AtrMinWin(50);
+  AtrMaxWin(600);
+  LimitePerdaDiaWin(300);
+  MetaGanhoDiaWin(900);
+
+  // ----- Perfil WDO (valores em pontos do dolar) -----
+  AlvoMinDol(5.0);
+  AlvoMaxDol(10.0);
+  StopMaxDol(3.0);
+  AtrMinDol(1.0);
+  AtrMaxDol(12.0);
+  LimitePerdaDiaDol(8.0);
+  MetaGanhoDiaDol(24.0);
+
+  // ----- Gestao diaria -----
+  MaxTradesDia(4);
+  MaxPerdasSeguidas(2);
+  UsarMetaDiaria(1);       // 1 = para de operar ao bater a meta; 0 = ignora
+
+var
+  // indicadores
+  emaCurta, emaLonga, smaFundo, valorAdx: Float;
+  atrWilder, trBarra, dif1, dif2: Float;
+  ema12m, ema26m, macdVal, sinalMacd, histMacd, histMacdAnt: Float;
+
+  // VWAP intradiaria
+  vwapDia, somaPV, somaVol, precoTipico: Float;
+
+  // controle de barra e de dia
+  idBarra, idBarraAnt, diaCorrente: Float;
+  novaBarra: Boolean;
+  barrasDesdeSaida: Integer;
+
+  // perfil do ativo (preenchido conforme WIN ou WDO)
+  alvoMin, alvoMax, stopMax, atrMin, atrMax: Float;
+  limitePerdaDia, metaGanhoDia: Float;
+
+  // sinais
+  tendAlta, tendBaixa: Boolean;
+  pullbackAlta, pullbackBaixa: Boolean;
+  candleForcaAlta, candleForcaBaixa: Boolean;
+  podeOperar: Boolean;
+
+  // trade em andamento
+  stopAtual, alvoAtual, riscoInicial, maxFavor, minFavor: Float;
+  saidaEnviada, ordemPendente: Boolean;
+
+  // contabilizacao diaria (por transicao de posicao)
+  posAtual, posAnterior: Integer;
+  precoEntradaReg, resultadoTrade, pontosDia: Float;
+  tradesDia, perdasSeguidas: Integer;
+  bloqueadoDia: Boolean;
+
+  // auxiliares de entrada
+  amplitude, stopCalc, riscoCalc, alvoCalc: Float;
+
+begin
+  // ================================================================
+  // 1. Identificacao da barra e virada do dia
+  // ================================================================
+  idBarra := (Date * 10000) + Time;
+  novaBarra := (idBarra <> idBarraAnt);
+
+  if (Date <> diaCorrente) then
+  begin
+    diaCorrente := Date;
+    somaPV := 0;
+    somaVol := 0;
+    vwapDia := 0;
+    pontosDia := 0;
+    tradesDia := 0;
+    perdasSeguidas := 0;
+    bloqueadoDia := false;
+    barrasDesdeSaida := 999;
+  end;
+
+  // ================================================================
+  // 2. Atualizacoes feitas UMA unica vez por barra
+  //    (usa a barra recem-fechada [1] para funcionar tanto em
+  //     execucao por tick quanto em execucao no fechamento do candle)
+  // ================================================================
+  if (novaBarra) then
+  begin
+    idBarraAnt := idBarra;
+    barrasDesdeSaida := barrasDesdeSaida + 1;
+    ordemPendente := false;
+    saidaEnviada := false;
+
+    // --- VWAP intradiaria acumulada ---
+    precoTipico := (High[1] + Low[1] + Close[1]) / 3;
+    somaPV := somaPV + (precoTipico * Volume[1]);
+    somaVol := somaVol + Volume[1];
+    if (somaVol > 0) then
+      vwapDia := somaPV / somaVol;
+
+    // --- True Range e ATR de Wilder da barra fechada ---
+    trBarra := High[1] - Low[1];
+    dif1 := High[1] - Close[2];
+    if (dif1 < 0) then
+      dif1 := 0 - dif1;
+    dif2 := Low[1] - Close[2];
+    if (dif2 < 0) then
+      dif2 := 0 - dif2;
+    if (dif1 > trBarra) then
+      trBarra := dif1;
+    if (dif2 > trBarra) then
+      trBarra := dif2;
+    if (atrWilder = 0) then
+      atrWilder := trBarra
+    else
+      atrWilder := atrWilder + ((trBarra - atrWilder) / PeriodoATR);
+
+    // --- MACD com EMAs recursivas sobre os fechamentos ---
+    if (ema12m = 0) then
+      ema12m := Close[1];
+    if (ema26m = 0) then
+      ema26m := Close[1];
+    ema12m := ema12m + ((2.0 / (MacdCurta + 1)) * (Close[1] - ema12m));
+    ema26m := ema26m + ((2.0 / (MacdLonga + 1)) * (Close[1] - ema26m));
+    macdVal := ema12m - ema26m;
+    sinalMacd := sinalMacd + ((2.0 / (MacdSinal + 1)) * (macdVal - sinalMacd));
+    histMacdAnt := histMacd;
+    histMacd := macdVal - sinalMacd;
+  end;
+
+  // ================================================================
+  // 3. Indicadores nativos
+  // ================================================================
+  emaCurta := MediaExp(PeriodoEmaCurta, Close);
+  emaLonga := MediaExp(PeriodoEmaLonga, Close);
+  smaFundo := Media(PeriodoTendencia, Close);
+  valorAdx := ADX(SuavizacaoADX, PeriodoADX);
+
+  // ================================================================
+  // 4. Perfil do ativo: WIN (indice ~180.000) x WDO (dolar ~5.500)
+  // ================================================================
+  if (Close > 50000) then
+  begin
+    alvoMin := AlvoMinWin;
+    alvoMax := AlvoMaxWin;
+    stopMax := StopMaxWin;
+    atrMin := AtrMinWin;
+    atrMax := AtrMaxWin;
+    limitePerdaDia := LimitePerdaDiaWin;
+    metaGanhoDia := MetaGanhoDiaWin;
+  end
+  else
+  begin
+    alvoMin := AlvoMinDol;
+    alvoMax := AlvoMaxDol;
+    stopMax := StopMaxDol;
+    atrMin := AtrMinDol;
+    atrMax := AtrMaxDol;
+    limitePerdaDia := LimitePerdaDiaDol;
+    metaGanhoDia := MetaGanhoDiaDol;
+  end;
+
+  // ================================================================
+  // 5. Contabilizacao por transicao de posicao
+  //    (registra resultado aproximado do trade quando a posicao zera)
+  // ================================================================
+  if (IsBought) then
+    posAtual := 1
+  else if (IsSold) then
+    posAtual := -1
+  else
+    posAtual := 0;
+
+  if ((posAtual = 1) and (posAnterior = 0)) then
+    precoEntradaReg := BuyPrice;
+  if ((posAtual = -1) and (posAnterior = 0)) then
+    precoEntradaReg := SellPrice;
+
+  if ((posAtual = 0) and (posAnterior <> 0)) then
+  begin
+    if (posAnterior = 1) then
+      resultadoTrade := Close - precoEntradaReg
+    else
+      resultadoTrade := precoEntradaReg - Close;
+
+    pontosDia := pontosDia + resultadoTrade;
+    tradesDia := tradesDia + 1;
+    if (resultadoTrade < 0) then
+      perdasSeguidas := perdasSeguidas + 1
+    else
+      perdasSeguidas := 0;
+    barrasDesdeSaida := 0;
+  end;
+
+  posAnterior := posAtual;
+
+  // ================================================================
+  // 6. Bloqueios da gestao diaria
+  // ================================================================
+  if (pontosDia <= -limitePerdaDia) then
+    bloqueadoDia := true;
+  if ((UsarMetaDiaria >= 1) and (pontosDia >= metaGanhoDia)) then
+    bloqueadoDia := true;
+  if (tradesDia >= MaxTradesDia) then
+    bloqueadoDia := true;
+  if (perdasSeguidas >= MaxPerdasSeguidas) then
+    bloqueadoDia := true;
+
+  // ================================================================
+  // 7. Zeragem compulsoria por horario
+  // ================================================================
+  if ((Time >= HoraZeragem) and (posAtual <> 0) and (not saidaEnviada)) then
+  begin
+    ClosePosition;
+    saidaEnviada := true;
+  end;
+
+  // ================================================================
+  // 8. Gestao da posicao aberta: stop, alvo, breakeven e trailing
+  // ================================================================
+  if ((posAtual = 1) and (not saidaEnviada) and (Time < HoraZeragem)) then
+  begin
+    if (Close > maxFavor) then
+      maxFavor := Close;
+
+    // breakeven apos andar 1R a favor
+    if (((Close - BuyPrice) >= (GatilhoBreakeven * riscoInicial)) and (stopAtual < BuyPrice)) then
+      stopAtual := BuyPrice;
+
+    // trailing por ATR apos andar 1,5R a favor
+    if (((Close - BuyPrice) >= (GatilhoTrailing * riscoInicial)) and ((maxFavor - (FatorTrailingATR * atrWilder)) > stopAtual)) then
+      stopAtual := maxFavor - (FatorTrailingATR * atrWilder);
+
+    if (Close <= stopAtual) then
+    begin
+      SellToCoverAtMarket;
+      saidaEnviada := true;
+    end
+    else if (Close >= alvoAtual) then
+    begin
+      SellToCoverAtMarket;
+      saidaEnviada := true;
+    end;
+  end;
+
+  if ((posAtual = -1) and (not saidaEnviada) and (Time < HoraZeragem)) then
+  begin
+    if ((Close < minFavor) or (minFavor = 0)) then
+      minFavor := Close;
+
+    // breakeven apos andar 1R a favor
+    if (((SellPrice - Close) >= (GatilhoBreakeven * riscoInicial)) and (stopAtual > SellPrice)) then
+      stopAtual := SellPrice;
+
+    // trailing por ATR apos andar 1,5R a favor
+    if (((SellPrice - Close) >= (GatilhoTrailing * riscoInicial)) and ((minFavor + (FatorTrailingATR * atrWilder)) < stopAtual)) then
+      stopAtual := minFavor + (FatorTrailingATR * atrWilder);
+
+    if (Close >= stopAtual) then
+    begin
+      BuyToCoverAtMarket;
+      saidaEnviada := true;
+    end
+    else if (Close <= alvoAtual) then
+    begin
+      BuyToCoverAtMarket;
+      saidaEnviada := true;
+    end;
+  end;
+
+  // ================================================================
+  // 9. Entradas
+  // ================================================================
+  podeOperar := (posAtual = 0)
+    and (not bloqueadoDia)
+    and (not ordemPendente)
+    and (Time >= HoraInicio)
+    and (Time < HoraFimEntradas)
+    and (barrasDesdeSaida >= EsperaAposSaida)
+    and (atrWilder >= atrMin)
+    and (atrWilder <= atrMax)
+    and (vwapDia > 0);
+
+  if (podeOperar) then
+  begin
+    amplitude := High - Low;
+
+    // --- contexto de tendencia com confluencia de filtros ---
+    tendAlta := (emaCurta > emaLonga)
+      and (Close > smaFundo)
+      and (Close > vwapDia)
+      and (valorAdx >= AdxMinimo);
+
+    tendBaixa := (emaCurta < emaLonga)
+      and (Close < smaFundo)
+      and (Close < vwapDia)
+      and (valorAdx >= AdxMinimo);
+
+    // --- pullback recente ate a regiao da EMA longa ---
+    pullbackAlta := (Lowest(Low, BarrasPullback) <= (emaLonga + (0.25 * atrWilder)));
+    pullbackBaixa := (Highest(High, BarrasPullback) >= (emaLonga - (0.25 * atrWilder)));
+
+    // --- candle de retomada com forca + momentum confirmando ---
+    candleForcaAlta := (amplitude > 0)
+      and (Close > Open)
+      and (Close > emaCurta)
+      and (((Close - Low) / amplitude) >= 0.66)
+      and (histMacd > histMacdAnt);
+
+    candleForcaBaixa := (amplitude > 0)
+      and (Close < Open)
+      and (Close < emaCurta)
+      and (((High - Close) / amplitude) >= 0.66)
+      and (histMacd < histMacdAnt);
+
+    // ------------------------- COMPRA -------------------------
+    if (tendAlta and pullbackAlta and candleForcaAlta) then
+    begin
+      // nao compra colado na maxima do dia anterior (barreira)
+      if ((Close > HighD(1)) or ((HighD(1) - Close) >= (0.5 * atrWilder))) then
+      begin
+        // stop tecnico: fundo dos ultimos N candles, com folga de 0,1 ATR
+        stopCalc := Lowest(Low, BarrasSwing) - (0.1 * atrWilder);
+        riscoCalc := Close - stopCalc;
+
+        // stop curto: se o stop tecnico for maior que o teto, descarta
+        if ((riscoCalc > 0) and (riscoCalc <= stopMax)) then
+        begin
+          alvoCalc := FatorAlvoATR * atrWilder;
+          if (alvoCalc < alvoMin) then
+            alvoCalc := alvoMin;
+          if (alvoCalc > alvoMax) then
+            alvoCalc := alvoMax;
+
+          // exige relacao risco/retorno minima
+          if (alvoCalc >= (RRMinimo * riscoCalc)) then
+          begin
+            BuyAtMarket;
+            ordemPendente := true;
+            stopAtual := stopCalc;
+            alvoAtual := Close + alvoCalc;
+            riscoInicial := riscoCalc;
+            maxFavor := Close;
+            minFavor := 0;
+          end;
+        end;
+      end;
+    end;
+
+    // ------------------------- VENDA -------------------------
+    if (tendBaixa and pullbackBaixa and candleForcaBaixa) then
+    begin
+      // nao vende colado na minima do dia anterior (barreira)
+      if ((Close < LowD(1)) or ((Close - LowD(1)) >= (0.5 * atrWilder))) then
+      begin
+        // stop tecnico: topo dos ultimos N candles, com folga de 0,1 ATR
+        stopCalc := Highest(High, BarrasSwing) + (0.1 * atrWilder);
+        riscoCalc := stopCalc - Close;
+
+        if ((riscoCalc > 0) and (riscoCalc <= stopMax)) then
+        begin
+          alvoCalc := FatorAlvoATR * atrWilder;
+          if (alvoCalc < alvoMin) then
+            alvoCalc := alvoMin;
+          if (alvoCalc > alvoMax) then
+            alvoCalc := alvoMax;
+
+          if (alvoCalc >= (RRMinimo * riscoCalc)) then
+          begin
+            SellShortAtMarket;
+            ordemPendente := true;
+            stopAtual := stopCalc;
+            alvoAtual := Close - alvoCalc;
+            riscoInicial := riscoCalc;
+            minFavor := Close;
+            maxFavor := 0;
+          end;
+        end;
+      end;
+    end;
+  end;
+end;
